@@ -23,7 +23,7 @@ import time
 from collections import defaultdict
 from contextlib import asynccontextmanager
 from typing import Any, Optional, Literal
-from urllib.parse import urlparse
+from urllib.parse import urlparse, unquote
 
 import aiohttp
 from curl_cffi.requests import AsyncSession, RequestsError
@@ -43,7 +43,7 @@ SITE_CONCURRENCY = int(os.environ.get("SITE_CONCURRENCY", 3))
 POOL_SIZE        = int(os.environ.get("POOL_SIZE", 500))
 POOL_PER_HOST    = int(os.environ.get("POOL_PER_HOST", 25))
 CONNECT_TIMEOUT  = float(os.environ.get("CONNECT_TIMEOUT", 8))
-REQUEST_TIMEOUT  = float(os.environ.get("REQUEST_TIMEOUT", 35))
+REQUEST_TIMEOUT  = float(os.environ.get("REQUEST_TIMEOUT", 60))
 CACHE_TTL        = float(os.environ.get("CACHE_TTL", 300))
 LOG_LEVEL        = os.environ.get("LOG_LEVEL", "warning").upper()
 LOG_FILE         = os.environ.get("LOG_FILE", "requests.txt")
@@ -481,7 +481,7 @@ async def lifespan(app: FastAPI):
             await res
 
 
-app = FastAPI(title="Shopify Validator", version="3.6.0", lifespan=lifespan)
+app = FastAPI(title="Shopify Validator", version="3.6.1", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -906,15 +906,17 @@ async def validate_card(
     effective_max_price = max_price if max_price is not None else MAX_PRICE
 
     site_url = site_url.strip()
+    # Decode %3A and other percent-encoded chars before permalink regex matching
+    site_url = unquote(site_url)
     ourl     = site_url if site_url.startswith("http") else f"https://{site_url}"
     hostname = urlparse(ourl).netloc
     proxy    = _parse_proxy(proxy_str)
     ua       = random.choice(USER_AGENTS)
 
-    FAST_TIMEOUT = 18.0
+    FAST_TIMEOUT = 45.0
 
     _path_lower = urlparse(ourl).path.lower()
-    _m_cart = re.search(r'/cart/(\d+):(\d+)', _path_lower)
+    _m_cart = re.search(r'/cart/(\d+)[:](\d+)', _path_lower)
     is_cart_permalink = _m_cart is not None
     permalink_variant_id = _m_cart.group(1) if _m_cart else None
     permalink_quantity   = int(_m_cart.group(2)) if _m_cart else 1
@@ -951,7 +953,6 @@ async def validate_card(
 
     sem = _site_semaphores[hostname]
 
-    # Fast session — verify=False, 18s timeout, HIGH client pool to kill timeouts
     proxy_parsed = _parse_proxy(proxy_str) if proxy_str else None
     proxies_dict = {"http": proxy_parsed, "https": proxy_parsed} if proxy_parsed else None
     try:
@@ -1557,7 +1558,6 @@ async def validate_card(
             except Exception as ex:
                 log.debug("delivery proposal error: %s", ex)
 
-            # ── TOKENIZATION ──
             vault_payload = {
                 "credit_card": {
                     "number":             cc,
@@ -1589,7 +1589,6 @@ async def validate_card(
             ]
 
             token = None
-            # Try with sig first, then without on failure
             for use_sig in ([True, False] if ident_sig else [False]):
                 hdrs = dict(vault_headers)
                 if not use_sig and "shopify-identification-signature" in hdrs:

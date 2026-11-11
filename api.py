@@ -472,7 +472,7 @@ async def lifespan(app: FastAPI):
             await res
 
 
-app = FastAPI(title="Shopify Validator", version="3.5.0", lifespan=lifespan)
+app = FastAPI(title="Shopify Validator", version="3.6.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -682,7 +682,6 @@ def _parse_gql_errors(errors: list) -> str:
 
 
 def _is_shopify_payments_gateway(pm: dict) -> bool:
-    """Detect Shopify Payments correctly by identifier, not display name."""
     if not isinstance(pm, dict):
         return False
 
@@ -734,7 +733,7 @@ async def _fetch_products(
         ]
         for url in urls_to_try:
             try:
-                resp = await session.get(url, allow_redirects=True)
+                resp = await session.get(url, allow_redirects=True, timeout=18.0)
                 if resp.status_code == 200:
                     data     = orjson.loads(resp.content)
                     products = data.get("products", [])
@@ -760,7 +759,7 @@ async def _fetch_products(
                 import xml.etree.ElementTree as ET
                 import re as _re
                 sitemap_url = f"{base_url}/sitemap_products_1.xml"
-                smap_resp = await session.get(sitemap_url, allow_redirects=True)
+                smap_resp = await session.get(sitemap_url, allow_redirects=True, timeout=18.0)
                 if smap_resp.status_code == 200:
                     root = ET.fromstring(smap_resp.content)
                     urls = []
@@ -774,7 +773,7 @@ async def _fetch_products(
                         sample_urls = random.sample(urls, min(25, len(urls)))
                         for purl in sample_urls:
                             try:
-                                p_resp = await session.get(purl, allow_redirects=True)
+                                p_resp = await session.get(purl, allow_redirects=True, timeout=12.0)
                                 matches = _re.finditer(
                                     r'"id":(\d+).*?"inStock":true.*?,"price":([\d.]+)',
                                     p_resp.text,
@@ -903,7 +902,8 @@ async def validate_card(
     proxy    = _parse_proxy(proxy_str)
     ua       = random.choice(USER_AGENTS)
 
-    # ── Direct cart permalink detection ──
+    FAST_TIMEOUT = 18.0
+
     _path_lower = urlparse(ourl).path.lower()
     _m_cart = re.search(r'/cart/(\d+):(\d+)', _path_lower)
     is_cart_permalink = _m_cart is not None
@@ -941,7 +941,21 @@ async def validate_card(
         }
 
     sem = _site_semaphores[hostname]
-    session, owned = _make_session(proxy_str)
+
+    # Fast session — verify=False, 18s timeout
+    proxy_parsed = _parse_proxy(proxy_str) if proxy_str else None
+    proxies_dict = {"http": proxy_parsed, "https": proxy_parsed} if proxy_parsed else None
+    try:
+        _fast_sess = AsyncSession(
+            impersonate="chrome",
+            timeout=FAST_TIMEOUT,
+            proxies=proxies_dict,
+            verify=False,
+        )
+        session = LoggedSession(_fast_sess)
+        owned = True
+    except Exception:
+        session, owned = _make_session(proxy_str)
 
     async with sem:
         try:
@@ -955,7 +969,6 @@ async def validate_card(
             s_zip  = addr["postalCode"]
 
             if is_cart_permalink:
-                # ── PERMALINK MODE: variant is baked into the URL ──
                 variant_id    = permalink_variant_id
                 price         = "0.01"
                 product_title = "Cart Permalink"
@@ -963,7 +976,6 @@ async def validate_card(
                 cart_added = True
                 final_variant_id = variant_id
             else:
-                # ── NORMAL MODE: fetch products, pick cheapest ──
                 best, all_candidates, err = await _fetch_products(ourl, proxy_str)
 
                 if all_candidates:
@@ -1016,13 +1028,13 @@ async def validate_card(
             }
 
             if is_cart_permalink:
-                # ── PERMALINK MODE: GET the permalink URL, it redirects to checkout ──
                 try:
                     cr = await session.get(
                         ourl,
                         allow_redirects=True,
                         headers={**base_headers,
                                  "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
+                        timeout=FAST_TIMEOUT,
                     )
                     checkout_url = str(cr.url)
                     page_text    = cr.text
@@ -1033,7 +1045,6 @@ async def validate_card(
                               message=str(ex)[:100],
                               is_site_error=True)
             else:
-                # ── NORMAL MODE: add to cart via /cart/add.js, then POST /checkout ──
                 cart_added = False
                 for payload, ct in [
                     (f"id={variant_id}&quantity=1",
@@ -1046,6 +1057,7 @@ async def validate_card(
                             f"https://{hostname}/cart/add.js",
                             data=payload,
                             headers={**base_headers, "Content-Type": ct, "Accept": "application/json"},
+                            timeout=FAST_TIMEOUT,
                         )
                         if r.status_code == 200:
                             cart_added = True
@@ -1062,6 +1074,7 @@ async def validate_card(
                         allow_redirects=True,
                         headers={**base_headers,
                                  "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
+                        timeout=FAST_TIMEOUT,
                     )
                     checkout_url = str(cr.url)
                     page_text    = cr.text
@@ -1088,6 +1101,7 @@ async def validate_card(
                                      "x-captcha-token": captcha_token,
                                      "x-turnstile-token": captcha_token,
                                      "x-hcaptcha-token": captcha_token},
+                            timeout=FAST_TIMEOUT,
                         )
                         if cr2.status_code == 200 and len(cr2.text) > len(page_text) * 0.5:
                             page_text = cr2.text
@@ -1296,6 +1310,7 @@ async def validate_card(
                         headers=gql_headers,
                         json={"query": QUERY_PROPOSAL_SHIPPING, "variables": ship_vars,
                               "operationName": "Proposal"},
+                        timeout=FAST_TIMEOUT,
                     )
                     resp_json = orjson.loads(r.content)
                 except (orjson.JSONDecodeError, asyncio.TimeoutError, RequestsError):
@@ -1464,6 +1479,7 @@ async def validate_card(
                     headers=gql_headers,
                     json={"query": QUERY_PROPOSAL_DELIVERY, "variables": deliv_vars,
                           "operationName": "Proposal"},
+                    timeout=FAST_TIMEOUT,
                 )
                 d_resp = orjson.loads(dr.content)
                 _del_sst = dr.headers.get("x-checkout-one-session-token")
@@ -1531,6 +1547,7 @@ async def validate_card(
             except Exception as ex:
                 log.debug("delivery proposal error: %s", ex)
 
+            # ── TOKENIZATION ──
             vault_payload = {
                 "credit_card": {
                     "number":             cc,
@@ -1558,21 +1575,31 @@ async def validate_card(
 
             vault_endpoints = [
                 "https://checkout.pci.shopifyinc.com/sessions",
-                "https://deposit.shopifyinc.com/sessions",
+                "https://deposit.shopifycs.com/sessions",
             ]
+
             token = None
-            for vault_url in vault_endpoints:
-                try:
-                    vr = await session.post(
-                        vault_url, json=vault_payload,
-                        headers=vault_headers,
-                    )
-                    vd = orjson.loads(vr.content)
-                    token = vd.get("id")
-                    if token:
-                        break
-                except Exception:
-                    continue
+            # Try with sig first, then without on failure
+            for use_sig in ([True, False] if ident_sig else [False]):
+                hdrs = dict(vault_headers)
+                if not use_sig and "shopify-identification-signature" in hdrs:
+                    del hdrs["shopify-identification-signature"]
+                for vault_url in vault_endpoints:
+                    try:
+                        vr = await session.post(
+                            vault_url, json=vault_payload,
+                            headers=hdrs,
+                            timeout=FAST_TIMEOUT,
+                        )
+                        if vr.status_code == 200:
+                            vd = orjson.loads(vr.content)
+                            token = vd.get("id")
+                            if token:
+                                break
+                    except Exception:
+                        continue
+                if token:
+                    break
 
             if not token:
                 return _r("TOKENIZATION_FAILED",
@@ -1663,6 +1690,7 @@ async def validate_card(
                         params={"operationName": "SubmitForCompletion"},
                         headers=gql_headers,
                         json=_build_submit_body(),
+                        timeout=FAST_TIMEOUT,
                     )
                     s_resp = orjson.loads(sr.content)
                     _sub_sst = sr.headers.get("x-checkout-one-session-token")
@@ -1752,6 +1780,7 @@ async def validate_card(
                                 params={"operationName": "PollForReceipt"},
                                 headers=gql_headers,
                                 json=poll_body,
+                                timeout=FAST_TIMEOUT,
                             )
                             pd = (orjson.loads(pr.content)).get("data", {}).get("receipt") or {}
                             pt = pd.get("__typename", "")
@@ -2006,4 +2035,6 @@ if __name__ == "__main__":
     print(f"[API] MAX_PRICE                 -> ${MAX_PRICE:.2f}")
     print(f"[API] SITE_CONCURRENCY          -> {SITE_CONCURRENCY}")
     print(f"[API] Supports cart permalinks  -> YES")
+    print(f"[API] Fast timeouts             -> {FAST_TIMEOUT}s per request")
+    print(f"[API] Tokenization              -> retry with/without sig")
     uvicorn.run(app, host="0.0.0.0", port=PORT, log_level="info")

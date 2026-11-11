@@ -458,6 +458,7 @@ USER_AGENTS = [
 ]
 
 _shared_session: Optional[LoggedSession] = None
+_fast_pool: Optional[LoggedSession] = None
 _site_semaphores: dict[str, asyncio.Semaphore] = defaultdict(
     lambda: asyncio.Semaphore(SITE_CONCURRENCY)
 )
@@ -467,10 +468,25 @@ _cards_cache: list[dict] = []
 _cards_loaded_at: float  = 0.0
 
 
+def _get_fast_pool() -> LoggedSession:
+    """Shared curl_cffi session — warm TCP connections across all cards.
+    Per-request proxies are passed via kwargs. NEVER close this per card."""
+    global _fast_pool
+    if _fast_pool is None:
+        _fast_pool = LoggedSession(AsyncSession(
+            impersonate="chrome",
+            timeout=45.0,
+            verify=False,
+            max_clients=200,
+        ))
+    return _fast_pool
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     global _shared_session
     _shared_session = LoggedSession(AsyncSession(impersonate="chrome", timeout=REQUEST_TIMEOUT))
+    _get_fast_pool()
     _reload_cards()
     log.warning("Shopify Validator API started pool=%d/host concurrency=%d/site keys=%d max_price=$%.2f",
                 POOL_SIZE, SITE_CONCURRENCY, len(VALID_API_KEYS), MAX_PRICE)
@@ -479,9 +495,16 @@ async def lifespan(app: FastAPI):
         res = _shared_session.close()
         if asyncio.iscoroutine(res):
             await res
+    if _fast_pool:
+        try:
+            res = _fast_pool.close()
+            if asyncio.iscoroutine(res):
+                await res
+        except Exception:
+            pass
 
 
-app = FastAPI(title="Shopify Validator", version="3.6.1", lifespan=lifespan)
+app = FastAPI(title="Shopify Validator", version="3.7.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -732,7 +755,9 @@ async def _fetch_products(
     if cached and (now - cached["ts"]) < CACHE_TTL:
         return cached.get("product"), cached.get("candidates", []), cached.get("err")
 
-    session, owned = _make_session(proxy_str)
+    session = _get_fast_pool()
+    proxy_parsed = _parse_proxy(proxy_str) if proxy_str else None
+    proxies_dict = {"http": proxy_parsed, "https": proxy_parsed} if proxy_parsed else None
 
     try:
         all_variants: list[dict] = []
@@ -742,7 +767,7 @@ async def _fetch_products(
         ]
         for url in urls_to_try:
             try:
-                resp = await session.get(url, allow_redirects=True, timeout=18.0)
+                resp = await session.get(url, proxies=proxies_dict, allow_redirects=True, timeout=20.0)
                 if resp.status_code == 200:
                     data     = orjson.loads(resp.content)
                     products = data.get("products", [])
@@ -768,7 +793,7 @@ async def _fetch_products(
                 import xml.etree.ElementTree as ET
                 import re as _re
                 sitemap_url = f"{base_url}/sitemap_products_1.xml"
-                smap_resp = await session.get(sitemap_url, allow_redirects=True, timeout=18.0)
+                smap_resp = await session.get(sitemap_url, proxies=proxies_dict, allow_redirects=True, timeout=20.0)
                 if smap_resp.status_code == 200:
                     root = ET.fromstring(smap_resp.content)
                     urls = []
@@ -782,7 +807,7 @@ async def _fetch_products(
                         sample_urls = random.sample(urls, min(25, len(urls)))
                         for purl in sample_urls:
                             try:
-                                p_resp = await session.get(purl, allow_redirects=True, timeout=12.0)
+                                p_resp = await session.get(purl, proxies=proxies_dict, allow_redirects=True, timeout=15.0)
                                 matches = _re.finditer(
                                     r'"id":(\d+).*?"inStock":true.*?,"price":([\d.]+)',
                                     p_resp.text,
@@ -881,11 +906,6 @@ async def _fetch_products(
         return None, [], err
     except Exception as ex:
         return None, [], str(ex)
-    finally:
-        if owned:
-            res = session.close()
-            if asyncio.iscoroutine(res):
-                await res
 
 
 async def validate_card(
@@ -906,7 +926,6 @@ async def validate_card(
     effective_max_price = max_price if max_price is not None else MAX_PRICE
 
     site_url = site_url.strip()
-    # Decode %3A and other percent-encoded chars before permalink regex matching
     site_url = unquote(site_url)
     ourl     = site_url if site_url.startswith("http") else f"https://{site_url}"
     hostname = urlparse(ourl).netloc
@@ -955,18 +974,8 @@ async def validate_card(
 
     proxy_parsed = _parse_proxy(proxy_str) if proxy_str else None
     proxies_dict = {"http": proxy_parsed, "https": proxy_parsed} if proxy_parsed else None
-    try:
-        _fast_sess = AsyncSession(
-            impersonate="chrome",
-            timeout=FAST_TIMEOUT,
-            proxies=proxies_dict,
-            verify=False,
-            max_clients=50,
-        )
-        session = LoggedSession(_fast_sess)
-        owned = True
-    except Exception:
-        session, owned = _make_session(proxy_str)
+
+    session = _get_fast_pool()
 
     async with sem:
         try:
@@ -1042,6 +1051,7 @@ async def validate_card(
                 try:
                     cr = await session.get(
                         ourl,
+                        proxies=proxies_dict,
                         allow_redirects=True,
                         headers={**base_headers,
                                  "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
@@ -1067,6 +1077,7 @@ async def validate_card(
                         r = await session.post(
                             f"https://{hostname}/cart/add.js",
                             data=payload,
+                            proxies=proxies_dict,
                             headers={**base_headers, "Content-Type": ct, "Accept": "application/json"},
                             timeout=FAST_TIMEOUT,
                         )
@@ -1082,6 +1093,7 @@ async def validate_card(
                 try:
                     cr = await session.post(
                         f"https://{hostname}/checkout/",
+                        proxies=proxies_dict,
                         allow_redirects=True,
                         headers={**base_headers,
                                  "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
@@ -1106,6 +1118,7 @@ async def validate_card(
                     try:
                         cr2 = await session.get(
                             checkout_url,
+                            proxies=proxies_dict,
                             allow_redirects=True,
                             headers={**base_headers,
                                      "Accept": "text/html,application/xhtml+xml,*/*;q=0.8",
@@ -1317,6 +1330,7 @@ async def validate_card(
                 try:
                     r = await session.post(
                         graphql_url,
+                        proxies=proxies_dict,
                         params={"operationName": "Proposal"},
                         headers=gql_headers,
                         json={"query": QUERY_PROPOSAL_SHIPPING, "variables": ship_vars,
@@ -1486,6 +1500,7 @@ async def validate_card(
             try:
                 dr = await session.post(
                     graphql_url,
+                    proxies=proxies_dict,
                     params={"operationName": "Proposal"},
                     headers=gql_headers,
                     json={"query": QUERY_PROPOSAL_DELIVERY, "variables": deliv_vars,
@@ -1597,6 +1612,7 @@ async def validate_card(
                     try:
                         vr = await session.post(
                             vault_url, json=vault_payload,
+                            proxies=proxies_dict,
                             headers=hdrs,
                             timeout=FAST_TIMEOUT,
                         )
@@ -1696,6 +1712,7 @@ async def validate_card(
                 try:
                     sr = await session.post(
                         graphql_url,
+                        proxies=proxies_dict,
                         params={"operationName": "SubmitForCompletion"},
                         headers=gql_headers,
                         json=_build_submit_body(),
@@ -1786,6 +1803,7 @@ async def validate_card(
                         try:
                             pr = await session.post(
                                 graphql_url,
+                                proxies=proxies_dict,
                                 params={"operationName": "PollForReceipt"},
                                 headers=gql_headers,
                                 json=poll_body,
@@ -1873,11 +1891,6 @@ async def validate_card(
                                              "connection to proxy")):
                 return _r("PROXY_ERROR", message=err_str, proxy_dead=True, is_site_error=True)
             return _r("SITE_ERROR", message=err_str, is_site_error=True)
-        finally:
-            if owned:
-                res = session.close()
-                if asyncio.iscoroutine(res):
-                    await res
 
 
 LIVE_RESPONSES = frozenset({
@@ -2044,6 +2057,7 @@ if __name__ == "__main__":
     print(f"[API] MAX_PRICE                 -> ${MAX_PRICE:.2f}")
     print(f"[API] SITE_CONCURRENCY          -> {SITE_CONCURRENCY}")
     print(f"[API] Supports cart permalinks  -> YES")
-    print(f"[API] Fast timeouts             -> {FAST_TIMEOUT}s per request")
+    print(f"[API] Fast timeouts             -> 45s per request")
     print(f"[API] Tokenization              -> retry with/without sig")
+    print(f"[API] Shared session            -> YES (max_clients=200)")
     uvicorn.run(app, host="0.0.0.0", port=PORT, log_level="info")

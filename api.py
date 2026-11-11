@@ -242,8 +242,17 @@ async def detect_and_solve_captcha(site_url: str, html: str, debug: bool = False
         if m:
             if debug:
                 log.warning("[CAPTCHA] reCAPTCHA sitekey=%s", m.group(1))
-            r = await captcha_solver(site_url, m.group(1),
-                                     captcha_type="recaptchaV3", debug=debug)
+            is_enterprise = (
+                "recaptcha/enterprise" in html_lower
+                or "grecaptcha.enterprise" in html_lower
+            )
+            r = await captcha_solver(
+                site_url, m.group(1),
+                captcha_type="recaptchaV3",
+                isEnterprise=is_enterprise,
+                pageAction="checkout",
+                debug=debug,
+            )
             return r.get("token")
 
     if "turnstile" in html_lower:
@@ -942,7 +951,7 @@ async def validate_card(
 
     sem = _site_semaphores[hostname]
 
-    # Fast session — verify=False, 18s timeout
+    # Fast session — verify=False, 18s timeout, HIGH client pool to kill timeouts
     proxy_parsed = _parse_proxy(proxy_str) if proxy_str else None
     proxies_dict = {"http": proxy_parsed, "https": proxy_parsed} if proxy_parsed else None
     try:
@@ -951,6 +960,7 @@ async def validate_card(
             timeout=FAST_TIMEOUT,
             proxies=proxies_dict,
             verify=False,
+            max_clients=50,
         )
         session = LoggedSession(_fast_sess)
         owned = True

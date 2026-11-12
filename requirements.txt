@@ -1,7 +1,7 @@
-curl_cffi>=0.7
+fastapi
+uvicorn
+curl_cffi
 aiohttp
 orjson
 aiofiles
-fastapi
-uvicorn
 python-dotenv

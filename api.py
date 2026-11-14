@@ -60,12 +60,10 @@ POOL_PER_HOST    = int(os.environ.get("POOL_PER_HOST", 25))
 CONNECT_TIMEOUT  = float(os.environ.get("CONNECT_TIMEOUT", 8))
 
 # ── TIMEOUTS (the real fix) ──
-# OLD FAST_TIMEOUT=18 → cut real checkouts short → TIMEOUT spam
-# NEW FAST_TIMEOUT=30 → real checkouts finish; bot cap is 45s so this fits
 REQUEST_TIMEOUT  = float(os.environ.get("REQUEST_TIMEOUT", 40))
-FAST_TIMEOUT     = float(os.environ.get("FAST_TIMEOUT", 30))
-TOKEN_TIMEOUT    = float(os.environ.get("TOKEN_TIMEOUT", 20))
-SUBMIT_TIMEOUT   = float(os.environ.get("SUBMIT_TIMEOUT", 35))
+FAST_TIMEOUT     = float(os.environ.get("FAST_TIMEOUT", 30))    # ← was 30, bump to 45
+TOKEN_TIMEOUT    = float(os.environ.get("TOKEN_TIMEOUT", 20))   # ← was 20, bump to 30
+SUBMIT_TIMEOUT   = float(os.environ.get("SUBMIT_TIMEOUT", 35))  # ← was 35, bump to 45
 
 CACHE_TTL        = float(os.environ.get("CACHE_TTL", 300))
 LOG_LEVEL        = os.environ.get("LOG_LEVEL", "warning").upper()

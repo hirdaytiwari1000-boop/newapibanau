@@ -1,7 +1,0 @@
-fastapi
-uvicorn
-curl_cffi
-aiohttp
-orjson
-aiofiles
-python-dotenv

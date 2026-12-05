@@ -9,29 +9,16 @@ package main
 
 import (
         "bufio"
-        "bytes"
-        "context"
         "encoding/json"
-        "fmt"
-        "io"
         "log"
-        "math"
-        "math/rand"
         "crypto/tls"
-        "net"
         "net/http"
-        "net/http/cookiejar"
-        "net/url"
         "os"
-        "regexp"
-        "runtime"
-        "strconv"
         "strings"
         "sync"
         "sync/atomic"
         "time"
 
-        fhttp "github.com/bogdanfinn/fhttp"
         tlsclient "github.com/bogdanfinn/tls-client"
         "github.com/bogdanfinn/tls-client/profiles"
 )
@@ -276,7 +263,7 @@ var (
         maxWorkers    = 2000
         workerSem     chan struct{}
         httpClient    *http.Client
-        tlsClients    sync.Map // map[string]*tlsclient.HttpClient
+        tlsClients    sync.Map // map[string]tlsclient.HttpClient
         sessionCookie sync.Map // map[string][]*http.Cookie
         requestCount  uint64
 )
@@ -414,9 +401,9 @@ func jsonResponse(w http.ResponseWriter, resp CheckResponse, code int) {
         json.NewEncoder(w).Encode(resp)
 }
 
-func getTLSClient(proxyURL string) (*tlsclient.HttpClient, error) {
+func getTLSClient(proxyURL string) (tlsclient.HttpClient, error) {
         if client, ok := tlsClients.Load(proxyURL); ok {
-                return client.(*tlsclient.HttpClient), nil
+                return client.(tlsclient.HttpClient), nil
         }
         
         options := []tlsclient.HttpClientOption{
@@ -426,10 +413,10 @@ func getTLSClient(proxyURL string) (*tlsclient.HttpClient, error) {
         }
         
         if proxyURL != "" {
-                options = append(options, tlsclient.WithProxyURL(proxyURL))
+                options = append(options, tlsclient.WithProxyUrl(proxyURL))
         }
         
-        client, err := tlsclient.NewHttpClient(options...)
+        client, err := tlsclient.NewHttpClient(tlsclient.NewNoopLogger(), options...)
         if err != nil {
                 return nil, err
         }

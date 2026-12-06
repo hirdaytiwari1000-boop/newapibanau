@@ -3730,7 +3730,6 @@ func buildResult(ccRaw string, res CheckResult, elapsed, site string) map[string
 		"Site":     siteStr,
 		"Charged":  isCharged,
 		"Approved": isApproved,
-		"Proxy":    "Live",
 		"Time":     elapsed,
 	}
 }

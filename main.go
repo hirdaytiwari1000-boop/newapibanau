@@ -291,7 +291,7 @@ var activeWorkers atomic.Int64
 var (
         domainMu          sync.Mutex
         domainLastReq     = make(map[string]time.Time)
-        domainMinGap      = 500 * time.Millisecond
+        domainMinGap      = 100 * time.Millisecond
         domainRateLimited = make(map[string]time.Time) // domain -> reset time
 )
 
@@ -613,6 +613,11 @@ func doGQLRequest(client tlsclient.HttpClient, gqlURL string, params map[string]
                 if err != nil {
                         return 0, "", err
                 }
+                // Hard per-request timeout so a stalled Shopify/Cloudflare
+                // connection cannot block a worker indefinitely.
+                ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+                defer cancel()
+                req = req.WithContext(ctx)
                 resp, err := client.Do(req)
                 if err != nil {
                         return 0, "", err
@@ -1419,6 +1424,11 @@ func processCardFull(cc, mes, ano, cvv, siteURL string, prodOverride *ProductRes
                         // Attempt 1: form-encoded
                         cr, _ := fhttp.NewRequest("POST", cartURL2, strings.NewReader(fmt.Sprintf("id=%s&quantity=1", vid2)))
                         setCartHeaders(cr, "application/x-www-form-urlencoded")
+                        // Hard per-request timeout so a stalled Shopify/Cloudflare
+                        // connection cannot block a worker indefinitely.
+                        ctxCart, cancelCart := context.WithTimeout(context.Background(), 12*time.Second)
+                        defer cancelCart()
+                        cr = cr.WithContext(ctxCart)
                         // Enforce a minimum gap between same-domain requests.
                         waitForDomain(cartURL2)
                         cResp, cErr := c.Do(cr)
@@ -1440,6 +1450,9 @@ func processCardFull(cc, mes, ano, cvv, siteURL string, prodOverride *ProductRes
                                 time.Sleep(time.Duration(600+rand.Intn(800)) * time.Millisecond)
                                 cr3, _ := fhttp.NewRequest("POST", cartURL2, strings.NewReader(fmt.Sprintf("id=%s&quantity=1", vid2)))
                                 setCartHeaders(cr3, "application/x-www-form-urlencoded")
+                                ctxCart3, cancelCart3 := context.WithTimeout(context.Background(), 12*time.Second)
+                                defer cancelCart3()
+                                cr3 = cr3.WithContext(ctxCart3)
                                 r3, e3 := c.Do(cr3)
                                 if r3 != nil {
                                         cStatus = r3.StatusCode
@@ -1459,6 +1472,9 @@ func processCardFull(cc, mes, ano, cvv, siteURL string, prodOverride *ProductRes
                         })
                         cr2, _ := fhttp.NewRequest("POST", cartURL2, bytes.NewReader(jsonCD))
                         setCartHeaders(cr2, "application/json")
+                        ctxCart2, cancelCart2 := context.WithTimeout(context.Background(), 12*time.Second)
+                        defer cancelCart2()
+                        cr2 = cr2.WithContext(ctxCart2)
                         cResp2, cErr2 := c.Do(cr2)
                         if cResp2 != nil {
                                 cStatus = cResp2.StatusCode

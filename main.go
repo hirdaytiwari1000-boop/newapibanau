@@ -291,7 +291,7 @@ var activeWorkers atomic.Int64
 var (
         domainMu          sync.Mutex
         domainLastReq     = make(map[string]time.Time)
-        domainMinGap      = 2 * time.Second
+        domainMinGap      = 500 * time.Millisecond
         domainRateLimited = make(map[string]time.Time) // domain -> reset time
 )
 
@@ -628,7 +628,7 @@ func doGQLRequest(client tlsclient.HttpClient, gqlURL string, params map[string]
                 if sc == 429 {
                         // Mark the domain rate-limited so other in-flight checks
                         // to the same store back off until the window resets.
-                        markRateLimited(domain, 30*time.Second)
+                        markRateLimited(domain, 10*time.Second)
                 }
                 // Exponential back-off (800–1600 ms jitter) before the single retry.
                 time.Sleep(time.Duration(800+rand.Intn(800)) * time.Millisecond)
@@ -708,7 +708,7 @@ func fetchProducts(domain, proxyStr string) (*ProductResult, error) {
                 if resp.StatusCode == 429 || resp.StatusCode == 503 {
                         io.Copy(io.Discard, resp.Body)
                         if resp.StatusCode == 429 {
-                                markRateLimited(domain, 30*time.Second)
+                                markRateLimited(domain, 10*time.Second)
                         }
                         // Jittered back-off 600–1400 ms — faster recovery on transient 429.
                         time.Sleep(time.Duration(600+rand.Intn(800)) * time.Millisecond)
@@ -1434,7 +1434,7 @@ func processCardFull(cc, mes, ano, cvv, siteURL string, prodOverride *ProductRes
                         // 429/503 → rate limited, back off with jitter and retry once
                         if cStatus == 429 || cStatus == 503 {
                                 if cStatus == 429 {
-                                        markRateLimited(cartURL2, 30*time.Second)
+                                        markRateLimited(cartURL2, 10*time.Second)
                                 }
                                 // Jittered back-off 600–1400 ms — faster recovery on transient 429.
                                 time.Sleep(time.Duration(600+rand.Intn(800)) * time.Millisecond)

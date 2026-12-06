@@ -871,6 +871,11 @@ func fetchProductsPhysical(domain, proxyStr string) (*ProductResult, error) {
                 }
                 // Enforce a minimum gap between same-domain requests.
                 waitForDomain(domain)
+                // Hard per-request timeout so a stalled Shopify/Cloudflare
+                // connection cannot block a worker indefinitely.
+                ctxPF2, cancelPF2 := context.WithTimeout(context.Background(), 12*time.Second)
+                defer cancelPF2()
+                req2 = req2.WithContext(ctxPF2)
                 resp2, e2 := client2.Do(req2)
                 if e2 != nil {
                         return nil, e2

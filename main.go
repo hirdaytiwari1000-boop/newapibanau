@@ -1232,6 +1232,19 @@ func processCard(cc, mes, ano, cvv, siteURL, proxyStr string) CheckResult {
         return processCardFull(cc, mes, ano, cvv, siteURL, nil, proxyStr, false)
 }
 
+// safeProcessCard wraps processCard with panic recovery. Card checks run in
+// background goroutines, where an unrecovered panic would crash the whole
+// server process. Any unexpected panic becomes a retryable CHECK_ERROR result.
+func safeProcessCard(cc, mes, ano, cvv, siteURL, proxyStr string) (res CheckResult) {
+        defer func() {
+                if r := recover(); r != nil {
+                        log.Printf("[panic] processCard recovered (site=%s): %v", siteURL, r)
+                        res = CheckResult{false, "CHECK_ERROR", "Shopify Payments", "0.00", "USD"}
+                }
+        }()
+        return processCard(cc, mes, ano, cvv, siteURL, proxyStr)
+}
+
 // processCardFull is the real implementation.
 // prodOverride: if non-nil, skip fetchProducts and use this product directly.
 // triedDigital: prevents infinite recursion when falling back to physical product.
@@ -3736,19 +3749,6 @@ func buildResult(ccRaw string, res CheckResult, elapsed, site string) map[string
 
 func handleCheck(w http.ResponseWriter, r *http.Request) {
 
-        // ── Concurrency gate: non-blocking acquire ───────────────────────────────
-        // If all maxWorkers slots are busy, return 503 immediately.
-        // Bot sees 503 -> record_error() -> routes CC to next node instead of waiting.
-        select {
-        case workerSem <- struct{}{}:
-                defer func() { <-workerSem }()
-        default:
-                jsonResp(w, 503, map[string]string{"error": "at capacity"})
-                return
-        }
-        activeWorkers.Add(1)
-        defer activeWorkers.Add(-1)
-
         rawQS := r.URL.RawQuery
         var ccRaw, proxyStr string
         for _, part := range strings.Split(rawQS, "&") {
@@ -3786,34 +3786,57 @@ func handleCheck(w http.ResponseWriter, r *http.Request) {
                 return
         }
 
-        // ── Overall card deadline: 50s ────────────────────────────────────────────
-        // Bot VPS timeout = 75s. We abort at 50s so Go returns a clean 504 response
-        // well before the bot-side timeout fires. Prevents zombie goroutines from
-        // holding workers past the point the bot has already given up.
+        // ── Concurrency gate: non-blocking acquire ───────────────────────────────
+        // If all maxWorkers slots are busy, return 503 immediately.
+        // Bot sees 503 -> record_error() -> routes CC to next node instead of waiting.
+        // The slot is owned by the check goroutine and released only when the
+        // check actually finishes, so a 60s HTTP timeout can never free a slot
+        // while the old check is still running.
+        select {
+        case workerSem <- struct{}{}:
+        default:
+                jsonResp(w, 503, map[string]string{"error": "at capacity"})
+                return
+        }
+        activeWorkers.Add(1)
+
+        // ── Overall card deadline: 57s ───────────────────────────────────────────
+        // Bot VPS timeout = 75s. We return a clean 504 at 60s and stop starting
+        // new retry attempts after 57s so abandoned goroutines wind down fast.
         type cardResult struct {
                 res  CheckResult
                 site string
         }
         done := make(chan cardResult, 1)
         go func() {
-                t := time.Now()
-                _ = t
-                var res CheckResult
                 usedSite := site
+                var res CheckResult
+                defer func() {
+                        if r := recover(); r != nil {
+                                log.Printf("[panic] handleCheck recovered: %v", r)
+                                res = CheckResult{false, "CHECK_ERROR", "Shopify Payments", "0.00", "USD"}
+                        }
+                        done <- cardResult{res, usedSite}
+                        activeWorkers.Add(-1)
+                        <-workerSem
+                }()
+                deadline := time.Now().Add(57 * time.Second)
                 for attempt := 0; attempt <= maxRetries; attempt++ {
                         if attempt > 0 {
+                                if time.Now().Add(2 * time.Second).After(deadline) {
+                                        break
+                                }
                                 newSite := pickSite()
                                 if newSite != "" && newSite != usedSite {
                                         usedSite = newSite
                                 }
                                 log.Printf("[retry] attempt=%d site=%s reason=%q", attempt, usedSite, res.Response)
                         }
-                        res = processCard(parsed.CC, parsed.Mes, parsed.Ano, parsed.CVV, usedSite, proxyStr)
+                        res = safeProcessCard(parsed.CC, parsed.Mes, parsed.Ano, parsed.CVV, usedSite, proxyStr)
                         if !isRetryableResult(res.Response) {
                                 break
                         }
                 }
-                done <- cardResult{res, usedSite}
         }()
 
         t0 := time.Now()
@@ -3925,9 +3948,20 @@ func handleBatch(w http.ResponseWriter, r *http.Request) {
                 wg.Add(1)
                 go func(ccLine string) {
                         defer wg.Done()
+                        defer func() {
+                                if r := recover(); r != nil {
+                                        log.Printf("[panic] batch card recovered: %v", r)
+                                        b, _ := json.Marshal(map[string]string{"CC": ccLine, "error": "internal error"})
+                                        results <- b
+                                }
+                        }()
                         // Acquire batch pool slot — blocks until a slot is free
                         pool <- struct{}{}
                         defer func() { <-pool }()
+                        // Also respect the global capacity shared with / checks.
+                        workerSem <- struct{}{}
+                        activeWorkers.Add(1)
+                        defer func() { activeWorkers.Add(-1); <-workerSem }()
 
                         parsed, err := parseCCString(ccLine)
                         if err != nil {
@@ -3952,7 +3986,7 @@ func handleBatch(w http.ResponseWriter, r *http.Request) {
                                                 usedSiteBatch = ns
                                         }
                                 }
-                                res = processCard(parsed.CC, parsed.Mes, parsed.Ano, parsed.CVV, usedSiteBatch, proxyStr)
+                                res = safeProcessCard(parsed.CC, parsed.Mes, parsed.Ano, parsed.CVV, usedSiteBatch, proxyStr)
                                 if !isRetryableResult(res.Response) {
                                         break
                                 }
@@ -4024,6 +4058,10 @@ func handleStats(w http.ResponseWriter, r *http.Request) {
         }
         ramUsedKB := ramTotalKB - ramAvailKB
         if ramAvailKB == 0 { ramUsedKB = ramTotalKB - ramFreeKB }
+        ramPct := 0.0
+        if ramTotalKB > 0 {
+                ramPct = math.Round(float64(ramUsedKB)/float64(ramTotalKB)*1000) / 10
+        }
 
         var diskUsedGB, diskTotalGB float64
 
@@ -4032,7 +4070,7 @@ func handleStats(w http.ResponseWriter, r *http.Request) {
                 "cpu_cores":      cores,
                 "ram_used_gb":    math.Round(float64(ramUsedKB)/1e6*100) / 100,
                 "ram_total_gb":   math.Round(float64(ramTotalKB)/1e6*100) / 100,
-                "ram_pct":        math.Round(float64(ramUsedKB)/float64(ramTotalKB)*1000) / 10,
+                "ram_pct":        ramPct,
                 "disk_used_gb":   math.Round(diskUsedGB*100) / 100,
                 "disk_total_gb":  math.Round(diskTotalGB*100) / 100,
                 "load_1m":        math.Round(load1*100) / 100,
